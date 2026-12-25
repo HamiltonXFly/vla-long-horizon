@@ -15,12 +15,21 @@ Configuration is read from environment variables so that the normal
 ``lerobot-eval`` command line can be used unchanged:
 
     VLA_LOG_DIR          output directory for logs (required to enable logging)
-    VLA_PERTURB_MODE     none | object | robot | auto   (default: none)
+    VLA_PERTURB_MODE     none | object | robot | auto | object_in | object_out | robot_stop
+                         (default: none)
+                         object_in / object_out are matched in distance: the target
+                         moves to the far corner of its LIBERO initial-placement region
+                         (in) or equally far in the opposite direction (out); the
+                         magnitude is ignored. robot_stop only zeroes the arm's joint
+                         velocities.
     VLA_PERTURB_MAG      magnitude: metres for object shift, radians (std) for
                          robot joint noise                (default: 0.0)
     VLA_PERTURB_DELAY    steps to wait after the first sub-goal completes
                          before perturbing                 (default: 5)
     VLA_PERTURB_SEED     base seed for perturbation randomness (default: 0)
+    VLA_PERTURB_TIMING   after_first | reset: perturb after the first sub-goal or
+                         before the first action (object mode only) (default: after_first)
+    VLA_PERTURB_KEEP_VEL 1 = joint noise leaves the joint velocities unchanged (default: 0)
 
 The patch only works when environments live in the main process, i.e. with
 ``--eval.batch_size=1`` (LeRobot then uses a SyncVectorEnv).
@@ -41,6 +50,13 @@ import numpy as np
 _PATCHED = False
 _LIVE_ENVS: list[Any] = []
 
+MODES = ("none", "object", "robot", "auto", "object_in", "object_out", "robot_stop")
+MODES_WITHOUT_MAGNITUDE = ("object_in", "object_out", "robot_stop")
+# pi0.5 places moka_pot_2 first in this task, so the pot it handles second is
+# moka_pot_1. In all other tasks the second object is the last one in the goal.
+SECOND_OBJECT = {"KITCHEN_SCENE8_put_both_moka_pots_on_the_stove": "moka_pot_1"}
+REGION_MARGIN = 0.002  # m, keeps object_in targets strictly inside the region
+
 
 # --------------------------------------------------------------------------- #
 # Configuration
@@ -52,23 +68,34 @@ class InstrumentConfig:
     perturb_mag: float = 0.0
     perturb_delay: int = 5
     perturb_seed: int = 0
+    perturb_timing: str = "after_first"
+    perturb_keep_vel: bool = False
 
     @classmethod
     def from_env(cls) -> "InstrumentConfig":
         log_dir = os.environ.get("VLA_LOG_DIR")
         mode = os.environ.get("VLA_PERTURB_MODE", "none").strip().lower()
-        if mode not in {"none", "object", "robot", "auto"}:
-            raise ValueError(f"VLA_PERTURB_MODE must be none|object|robot|auto, got {mode!r}")
+        if mode not in MODES:
+            raise ValueError(f"VLA_PERTURB_MODE must be one of {'|'.join(MODES)}, got {mode!r}")
+        timing = os.environ.get("VLA_PERTURB_TIMING", "after_first").strip().lower()
+        if timing not in {"after_first", "reset"}:
+            raise ValueError(f"VLA_PERTURB_TIMING must be after_first|reset, got {timing!r}")
+        if timing == "reset" and mode != "object":
+            raise ValueError("VLA_PERTURB_TIMING=reset needs VLA_PERTURB_MODE=object")
         return cls(
             log_dir=Path(log_dir) if log_dir else None,
             perturb_mode=mode,
             perturb_mag=float(os.environ.get("VLA_PERTURB_MAG", "0.0")),
             perturb_delay=int(os.environ.get("VLA_PERTURB_DELAY", "5")),
             perturb_seed=int(os.environ.get("VLA_PERTURB_SEED", "0")),
+            perturb_timing=timing,
+            perturb_keep_vel=os.environ.get("VLA_PERTURB_KEEP_VEL", "0").strip() == "1",
         )
 
     @property
     def perturb_enabled(self) -> bool:
+        if self.perturb_mode in MODES_WITHOUT_MAGNITUDE:
+            return True
         return self.perturb_mode != "none" and self.perturb_mag > 0
 
 
@@ -100,6 +127,9 @@ class EpisodeRecord:
     perturb_target: str | None = None
     perturb_kind: str | None = None
     perturb_vector: list[float] | None = None
+    perturb_from: list[float] | None = None  # object xy before / after the shift
+    perturb_to: list[float] | None = None
+    perturb_region: list[float] | None = None  # x0, y0, x1, y1 of the initial-placement region
     first_partial_step: int | None = None
 
     def n_steps(self) -> int:
@@ -153,13 +183,44 @@ def _free_joint_name(inner: Any, name: str) -> str | None:
     return joints[-1] if joints else None
 
 
-def _apply_object_shift(inner: Any, name: str, rng: np.random.Generator, mag: float) -> list[float] | None:
+def _init_region(inner: Any, name: str) -> list[float] | None:
+    """Region (x0, y0, x1, y1) in which LIBERO places this object at reset."""
+    problem = inner.parsed_problem
+    for state in problem.get("initial_state", []):
+        if len(state) == 3 and state[1] == name:
+            ranges = problem.get("regions", {}).get(state[2], {}).get("ranges")
+            if ranges:
+                x0, y0, x1, y1 = (float(v) for v in ranges[0])
+                return [min(x0, x1), min(y0, y1), max(x0, x1), max(y0, y1)]
+    return None
+
+
+def _matched_shift(xy: np.ndarray, region: list[float], inside: bool) -> np.ndarray:
+    """Shift to the far corner of the region, or equally far the opposite way."""
+    x0, y0, x1, y1 = region
+    corners = np.array([[x, y] for x in (x0 + REGION_MARGIN, x1 - REGION_MARGIN)
+                        for y in (y0 + REGION_MARGIN, y1 - REGION_MARGIN)])
+    delta = corners - xy
+    far = delta[np.argmax(np.linalg.norm(delta, axis=1))]
+    return far if inside else -far
+
+
+def _object_xy(inner: Any, name: str) -> np.ndarray | None:
     joint = _free_joint_name(inner, name)
     if joint is None:
         return None
-    qpos = np.array(inner.sim.data.get_joint_qpos(joint), dtype=np.float64)
+    return np.array(inner.sim.data.get_joint_qpos(joint), dtype=np.float64)[:2]
+
+
+def _random_shift(rng: np.random.Generator, mag: float) -> np.ndarray:
     theta = rng.uniform(0, 2 * np.pi)
-    delta = np.array([mag * np.cos(theta), mag * np.sin(theta), 0.0])
+    return mag * np.array([np.cos(theta), np.sin(theta)])
+
+
+def _apply_object_shift(inner: Any, name: str, shift_xy: np.ndarray) -> list[float]:
+    joint = _free_joint_name(inner, name)
+    qpos = np.array(inner.sim.data.get_joint_qpos(joint), dtype=np.float64)
+    delta = np.array([shift_xy[0], shift_xy[1], 0.0])
     qpos[:3] = qpos[:3] + delta
     inner.sim.data.set_joint_qpos(joint, qpos)
     try:
@@ -170,13 +231,14 @@ def _apply_object_shift(inner: Any, name: str, rng: np.random.Generator, mag: fl
     return delta.tolist()
 
 
-def _apply_robot_noise(inner: Any, rng: np.random.Generator, std: float) -> list[float]:
+def _apply_robot_noise(inner: Any, rng: np.random.Generator, std: float, keep_vel: bool = False) -> list[float]:
     robot = inner.robots[0]
     idx = list(robot._ref_joint_pos_indexes)
     vidx = list(robot._ref_joint_vel_indexes)
-    delta = rng.normal(0.0, std, size=len(idx))
+    delta = rng.normal(0.0, std, size=len(idx)) if std > 0 else np.zeros(len(idx))
     inner.sim.data.qpos[idx] = inner.sim.data.qpos[idx] + delta
-    inner.sim.data.qvel[vidx] = 0.0
+    if not keep_vel:
+        inner.sim.data.qvel[vidx] = 0.0
     inner.sim.forward()
     return delta.tolist()
 
@@ -246,6 +308,11 @@ def _flush(env: Any) -> None:
         "perturb_target": rec.perturb_target,
         "perturb_kind": rec.perturb_kind,
         "perturb_vector": rec.perturb_vector,
+        "perturb_timing": cfg.perturb_timing,
+        "perturb_keep_vel": cfg.perturb_keep_vel,
+        "perturb_from": rec.perturb_from,
+        "perturb_to": rec.perturb_to,
+        "perturb_region": rec.perturb_region,
         "wall_time_s": round(time.time() - rec.start_time, 3),
         "episode_file": f"episodes/{stem}.npz",
     }
@@ -293,10 +360,55 @@ def _record_step(env: Any, action: np.ndarray, success: bool) -> None:
     rec.success_flags.append(bool(success))
 
 
+def _episode_rng(cfg: InstrumentConfig, rec: EpisodeRecord) -> np.random.Generator:
+    return np.random.default_rng(cfg.perturb_seed * 100003 + rec.task_id * 1009 + rec.init_state_id)
+
+
+def _shift_target(
+    inner: Any, rec: EpisodeRecord, name: str | None, mode: str, rng: np.random.Generator, mag: float
+) -> list[float] | None:
+    """Shift object `name` according to `mode`; None if that is not possible."""
+    xy = _object_xy(inner, name) if name is not None else None
+    if xy is None:
+        return None
+    region = _init_region(inner, name)
+    if mode == "object":
+        shift = _random_shift(rng, mag)
+    elif region is None:
+        return None
+    else:
+        shift = _matched_shift(xy, region, inside=mode == "object_in")
+    vec = _apply_object_shift(inner, name, shift)
+    rec.perturb_target = name
+    rec.perturb_kind = {"object": "object_shift_xy", "object_in": "object_shift_in",
+                        "object_out": "object_shift_out"}[mode]
+    rec.perturb_from, rec.perturb_to, rec.perturb_region = xy.tolist(), (xy + shift).tolist(), region
+    return vec
+
+
+def _perturb_at_reset(env: Any, obs: Any) -> Any:
+    """Before the first action, shift the object that the policy normally handles second."""
+    cfg: InstrumentConfig = env._vla_cfg
+    rec: EpisodeRecord = env._vla_record
+    if not cfg.perturb_enabled or cfg.perturb_timing != "reset":
+        return obs
+    inner = _inner(env)
+    movable = [next((a for a in s[1:] if a in inner.objects_dict), None) for s in env._vla_goal]
+    target = SECOND_OBJECT.get(rec.task_name, next((m for m in reversed(movable) if m is not None), None))
+    vec = _shift_target(inner, rec, target, "object", _episode_rng(cfg, rec), cfg.perturb_mag)
+    rec.perturbed = True
+    rec.perturb_step = 0
+    rec.perturb_vector = vec
+    if vec is None:
+        rec.perturb_kind = "skipped_no_movable_target"
+        return obs
+    return _refresh_obs(env)
+
+
 def _maybe_perturb(env: Any, obs: Any) -> Any:
     cfg: InstrumentConfig = env._vla_cfg
     rec: EpisodeRecord = env._vla_record
-    if not cfg.perturb_enabled or rec.perturbed:
+    if not cfg.perturb_enabled or cfg.perturb_timing != "after_first" or rec.perturbed:
         return obs
     row = rec.pred_rows[-1]
     n_sat, n_tot = sum(row), len(row)
@@ -314,27 +426,26 @@ def _maybe_perturb(env: Any, obs: Any) -> Any:
         return obs
 
     inner = _inner(env)
-    rng = np.random.default_rng(cfg.perturb_seed * 100003 + rec.task_id * 1009 + rec.init_state_id)
+    rng = _episode_rng(cfg, rec)
     remaining = [s for s, ok in zip(env._vla_goal, row) if not ok]
     target_obj = next((a for s in remaining for a in s[1:] if a in inner.objects_dict), None)
 
     mode = cfg.perturb_mode
     if mode == "auto":
         mode = "object" if target_obj is not None else "robot"
-    vec = None
-    if mode == "object" and target_obj is not None:
-        vec = _apply_object_shift(inner, target_obj, rng, cfg.perturb_mag)
-        if vec is not None:
-            rec.perturb_target, rec.perturb_kind = target_obj, "object_shift_xy"
-    if vec is None and mode in {"robot", "object"}:
-        if mode == "object":
+    if mode.startswith("object"):
+        vec = _shift_target(inner, rec, target_obj, mode, rng, cfg.perturb_mag)
+        if vec is None:
             # requested object perturbation but the remaining sub-goal has no movable object
             rec.perturbed = True
             rec.perturb_kind = "skipped_no_movable_target"
             rec.perturb_step = rec.n_steps() - 1
             return obs
-        vec = _apply_robot_noise(inner, rng, cfg.perturb_mag)
-        rec.perturb_target, rec.perturb_kind = "robot_arm", "joint_noise"
+    else:
+        std = 0.0 if mode == "robot_stop" else cfg.perturb_mag
+        vec = _apply_robot_noise(inner, rng, std, keep_vel=cfg.perturb_keep_vel)
+        rec.perturb_target = "robot_arm"
+        rec.perturb_kind = "joint_stop" if mode == "robot_stop" else "joint_noise"
     rec.perturbed = True
     rec.perturb_step = rec.n_steps() - 1
     rec.perturb_vector = vec
@@ -377,7 +488,7 @@ def patch_libero(cfg: InstrumentConfig | None = None) -> InstrumentConfig:
             tracked_objects=_movable_goal_objects(inner, goal),
             initial_preds=_eval_predicates(inner, goal),
         )
-        return observation, info
+        return _perturb_at_reset(self, observation), info
 
     def step(self, action):
         observation, reward, terminated, truncated, info = orig_step(self, action)
@@ -411,6 +522,8 @@ def patch_libero(cfg: InstrumentConfig | None = None) -> InstrumentConfig:
                     "perturb_mag": cfg.perturb_mag,
                     "perturb_delay": cfg.perturb_delay,
                     "perturb_seed": cfg.perturb_seed,
+                    "perturb_timing": cfg.perturb_timing,
+                    "perturb_keep_vel": cfg.perturb_keep_vel,
                     "created": time.strftime("%Y-%m-%d %H:%M:%S"),
                 },
                 f,

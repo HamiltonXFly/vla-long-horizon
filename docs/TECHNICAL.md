@@ -235,6 +235,15 @@ python analysis/make_readme_figures.py
 python -m pytest tests -q
 ```
 
+Control experiments (interruption vs unfamiliar position; sudden stop vs joint
+offset; timing). Needs LeRobot 0.6.x, because 0.7 moved the LIBERO wrapper:
+
+```bash
+pip install "lerobot[pi,libero]==0.6.1"
+bash scripts/run_controls.sh 1000 1     # quick check, one episode per task and condition
+bash scripts/run_controls.sh 1000 50    # full run, can be restarted
+```
+
 ## References
 
 * K. Black et al., π0: A Vision-Language-Action Flow Model for General Robot Control (2024); Physical Intelligence, π0.5 (2025)
