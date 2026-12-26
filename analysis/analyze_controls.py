@@ -1,14 +1,19 @@
 #!/usr/bin/env python
 """Compare the control conditions written by scripts/run_controls.sh.
 
-    python analysis/analyze_controls.py outputs/controls_seed1000_n50 --out reports/controls_seed1000_n50
+    python analysis/analyze_controls.py outputs/controls_seed1000_n50 [more seeds ...] --out reports/controls
 
-Every comparison is paired: the same task and initial state under two conditions.
+Every comparison is paired: the same task, initial state and seed under two conditions.
 Only episodes that reached the first sub-goal (and, for mid-episode conditions,
 were actually perturbed) are used. Episodes in which the physics became unstable
 after an object shift are excluded, as in analyze_perturbation.py, and so are
 episodes in which the shifted object landed in another object and was pushed away.
-p-values are exact McNemar tests, Holm-corrected over all comparisons.
+p-values are Holm-corrected over all comparisons.
+
+Seeds share the 50 initial states of each task, so episodes from different seeds are
+not independent. With several seeds, confidence intervals resample initial states (all
+seeds of a state together) and p-values flip the sign of whole initial states. With one
+seed these are Wilson intervals and exact McNemar tests.
 """
 
 from __future__ import annotations
@@ -25,7 +30,9 @@ JUMP_THRESHOLD_M = 0.15
 COLLISION_THRESHOLD_M = 0.01  # the object leaves its new place within 4 steps (0.2 s)
 OBJECT_TASKS = [0, 1, 2, 4, 6, 7, 8]
 ARM_TASKS = [3, 9]
-CONDITIONS = ["baseline", "mid10", "in", "out", "reset10", "noise", "stop", "noise_vel", "noise_late"]
+CONDITIONS = ["baseline", "mid3", "mid6", "mid10", "in", "out", "reset10",
+              "noise", "noise06", "noise10", "stop", "noise_vel", "noise_late"]
+KEY = ["seed", "task_id", "init_state_id"]
 # (a, b, tasks, question); the difference is success(a) - success(b)
 COMPARISONS = [
     ("in", "out", OBJECT_TASKS, "same distance: familiar vs unfamiliar position"),
@@ -55,6 +62,33 @@ def mcnemar_exact(n10: int, n01: int) -> float:
         return 1.0
     tail = sum(math.comb(n, i) for i in range(min(n10, n01) + 1)) / 2**n
     return min(1.0, 2 * tail)
+
+
+def cluster_sums(df: pd.DataFrame, col: str) -> list[np.ndarray]:
+    """Per task: one row (sum of col, number of episodes) per initial state."""
+    g = df.groupby(["task_id", "init_state_id"])[col].agg(["sum", "size"]).astype(float)
+    return [d.to_numpy() for _, d in g.groupby(level="task_id")]
+
+
+def cluster_ci(df: pd.DataFrame, col: str, n_boot: int = 5000) -> tuple[float, float]:
+    """95% bootstrap interval of the mean of col, resampling initial states within each task."""
+    rng, total = np.random.default_rng(0), np.zeros((n_boot, 2))
+    for c in cluster_sums(df, col):
+        total += c[rng.integers(len(c), size=(n_boot, len(c)))].sum(axis=1)
+    lo, hi = np.percentile(total[:, 0] / total[:, 1], [2.5, 97.5])
+    return float(lo), float(hi)
+
+
+def sign_flip_p(df: pd.DataFrame, col: str, n_perm: int = 100_000) -> float:
+    """Two-sided p-value: under no effect, the sign of each initial state's summed difference is random."""
+    d = np.concatenate([c[:, 0] for c in cluster_sums(df, col)])
+    d = d[d != 0]
+    if not d.size:
+        return 1.0
+    rng, hits = np.random.default_rng(0), 0
+    for _ in range(n_perm // 10_000):
+        hits += int((np.abs(rng.choice([-1.0, 1.0], size=(10_000, d.size)) @ d) >= abs(d.sum()) - 1e-9).sum())
+    return (hits + 1) / (n_perm // 10_000 * 10_000 + 1)
 
 
 def holm(p: list[float]) -> list[float]:
@@ -94,8 +128,13 @@ def is_collided(run: Path, r: dict) -> bool:
     return bool(xy.size and np.linalg.norm(xy - np.array(r["perturb_to"]), axis=1).max() > COLLISION_THRESHOLD_M)
 
 
+def seed_of(run: Path) -> int:
+    f = run / "instrument_config.json"
+    return int(json.loads(f.read_text()).get("perturb_seed", 0)) if f.exists() else 0
+
+
 def load(run: Path) -> pd.DataFrame:
-    rows = []
+    rows, seed = [], seed_of(run)
     for line in (run / "summary.jsonl").read_text().splitlines():
         r = json.loads(line)
         init = r["initially_true"] or [False] * len(r["predicates"])
@@ -103,6 +142,7 @@ def load(run: Path) -> pd.DataFrame:
         src = r.get("perturb_from")
         rows.append({
             "condition": run.name,
+            "seed": seed,
             "task_id": r["task_id"],
             "init_state_id": r["init_state_id"],
             "success": bool(r["success"]),
@@ -125,21 +165,17 @@ def load(run: Path) -> pd.DataFrame:
 
 
 def compare(eps: pd.DataFrame, a: str, b: str, tasks: list[int], n_boot: int = 5000) -> dict | None:
-    key = ["task_id", "init_state_id"]
     use = eps[eps["used"] & eps["task_id"].isin(tasks)]
-    m = use[use["condition"] == a].merge(use[use["condition"] == b], on=key, suffixes=("_a", "_b"))
+    m = use[use["condition"] == a].merge(use[use["condition"] == b], on=KEY, suffixes=("_a", "_b"))
     if m.empty:
         return None
     sa, sb = m["success_a"].to_numpy(float), m["success_b"].to_numpy(float)
-    rng = np.random.default_rng(0)
-    groups = [np.flatnonzero(m["task_id"].to_numpy() == t) for t in m["task_id"].unique()]
-    diff = sa - sb
-    boot = [np.concatenate([diff[rng.choice(g, len(g))] for g in groups]).mean() for _ in range(n_boot)]
-    lo, hi = np.percentile(boot, [2.5, 97.5])
+    m["diff"] = diff = sa - sb
+    lo, hi = cluster_ci(m, "diff", n_boot)
     n10, n01 = int(((sa == 1) & (sb == 0)).sum()), int(((sa == 0) & (sb == 1)).sum())
     return {"a": a, "b": b, "n_pairs": len(m), "success_a": sa.mean(), "success_b": sb.mean(),
             "diff": diff.mean(), "ci_lo": lo, "ci_hi": hi, "only_a": n10, "only_b": n01,
-            "p": mcnemar_exact(n10, n01)}
+            "p": mcnemar_exact(n10, n01) if m["seed"].nunique() == 1 else sign_flip_p(m, "diff")}
 
 
 def pct(x: float) -> str:
@@ -148,15 +184,21 @@ def pct(x: float) -> str:
 
 def main() -> None:
     ap = argparse.ArgumentParser()
-    ap.add_argument("root", type=Path)
+    ap.add_argument("roots", type=Path, nargs="+", help="one folder per seed")
     ap.add_argument("--out", type=Path, required=True)
     args = ap.parse_args()
     args.out.mkdir(parents=True, exist_ok=True)
 
-    found = [c for c in CONDITIONS if (args.root / c / "summary.jsonl").exists()]
+    done = [{c for c in CONDITIONS if (root / c / "summary.jsonl").exists()} for root in args.roots]
+    found = [c for c in CONDITIONS if all(c in d for d in done)]
     if not found:
-        raise SystemExit(f"no finished conditions in {args.root}")
-    eps = pd.concat([load(args.root / c) for c in found], ignore_index=True)
+        raise SystemExit(f"no condition is finished in all of {[str(r) for r in args.roots]}")
+    if partial := sorted(set().union(*done) - set(found)):
+        print(f"WARNING: left out, not finished for every seed: {partial}\n")
+    eps = pd.concat([load(root / c) for root in args.roots for c in found], ignore_index=True)
+    if eps.duplicated(["condition", *KEY]).any():
+        raise SystemExit("two folders contain the same seed")
+    seeds = sorted(eps["seed"].unique().tolist())
     eps.to_csv(args.out / "episodes.csv", index=False)
 
     rates = []
@@ -167,7 +209,7 @@ def main() -> None:
                 continue
             u = d[d["used"]]
             k, n = int(u["success"].sum()), len(u)
-            lo, hi = wilson(k, n)
+            lo, hi = wilson(k, n) if len(seeds) == 1 or n == 0 else cluster_ci(u, "success")
             rates.append({"condition": c, "tasks": label, "episodes": len(d), "used": n, "successes": k,
                           "rate": k / n if n else np.nan, "ci_lo": lo, "ci_hi": hi,
                           "n_excluded": int((d["unstable"] | d["collided"]).sum()),
@@ -192,7 +234,7 @@ def main() -> None:
     per_task.columns = [f"T{t}" for t in per_task.columns]
     per_task.to_csv(args.out / "per_task.csv")
 
-    md = ["# Control experiments", "", "## Success rates", "",
+    md = ["# Control experiments", "", f"Seeds: {', '.join(map(str, seeds))}", "", "## Success rates", "",
           "| Condition | Tasks | Success | 95% CI | n used / run | Unstable or collided | Mean shift | Mean distance outside region |",
           "|---|---|---|---|---|---|---|---|"]
     for r in rates.itertuples():

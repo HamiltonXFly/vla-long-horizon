@@ -2,11 +2,12 @@
 # Control experiments: why does pi0.5 fail after a mid-episode disturbance?
 #
 #   baseline   no perturbation (all tasks)                        reference
-#   mid10      object 10 cm, after the first sub-goal             repeats the original run
+#   mid3/6/10  object 3, 6 or 10 cm, after the first sub-goal     how large must the shift be?
 #   in         object to the far corner of its training region    interrupted, position familiar
 #   out        equally far, but away from the region              interrupted, position unfamiliar
 #   reset10    same 10 cm shift, before the first action          not interrupted, unfamiliar
-#   noise      joint noise 0.03 rad, velocities zeroed            repeats the original run
+#   noise      joint noise 0.03 rad, velocities zeroed            smallest arm disturbance
+#   noise06/10 the same with 0.06 or 0.10 rad                     how large must the offset be?
 #   stop       velocities zeroed only                             is the stop alone enough?
 #   noise_vel  joint noise 0.03 rad, velocities kept              is the offset alone enough?
 #   noise_late joint noise 0.03 rad, 30 steps later               does the timing matter?
@@ -27,6 +28,7 @@ ARM="[3,9]"
 ALL="[0,1,2,3,4,5,6,7,8,9]"
 export MUJOCO_GL="${MUJOCO_GL:-egl}"
 mkdir -p "$ROOT"
+python scripts/record_environment.py "$ROOT"   # stops if ROOT was started on another setup
 
 # run NAME TASK_IDS [VAR=VALUE ...]
 run() {
@@ -60,5 +62,9 @@ run noise      "$ARM" VLA_PERTURB_MODE=robot      VLA_PERTURB_MAG=0.03
 run stop       "$ARM" VLA_PERTURB_MODE=robot_stop
 run noise_vel  "$ARM" VLA_PERTURB_MODE=robot      VLA_PERTURB_MAG=0.03 VLA_PERTURB_KEEP_VEL=1
 run noise_late "$ARM" VLA_PERTURB_MODE=robot      VLA_PERTURB_MAG=0.03 VLA_PERTURB_DELAY=30
+run mid3       "$OBJ" VLA_PERTURB_MODE=object     VLA_PERTURB_MAG=0.03
+run mid6       "$OBJ" VLA_PERTURB_MODE=object     VLA_PERTURB_MAG=0.06
+run noise06    "$ARM" VLA_PERTURB_MODE=robot      VLA_PERTURB_MAG=0.06
+run noise10    "$ARM" VLA_PERTURB_MODE=robot      VLA_PERTURB_MAG=0.10
 
 python analysis/analyze_controls.py "$ROOT" --out "reports/controls_seed${SEED}_n${N_EP}"

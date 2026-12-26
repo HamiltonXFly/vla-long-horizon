@@ -92,9 +92,10 @@ def test_statistics():
     assert ac.holm([0.01, 0.04, 0.03]) == pytest.approx([0.03, 0.06, 0.06])
 
 
-def _write_condition(root, name, tasks, rate, rng):
+def _write_condition(root, name, tasks, rate, rng, seed=0):
     run = root / name
     (run / "episodes").mkdir(parents=True)
+    (run / "instrument_config.json").write_text(json.dumps({"perturb_seed": seed}))
     kind = None if name == "baseline" else "object_shift_xy" if tasks[0] == 0 else "joint_noise"
     with open(run / "summary.jsonl", "w") as f:
         for t in tasks:
@@ -135,3 +136,50 @@ def test_collision_is_detected(tmp_path):
         r = {"perturb_to": [0.1, 0.0], "perturb_target": "y", "perturb_step": 10,
              "perturb_timing": "after_first", "episode_file": "episodes/a.npz"}
         assert ac.is_collided(tmp_path, r) is expected
+
+
+def _analyse(tmp_path, monkeypatch, seeds, rates):
+    import analyze_controls as ac
+    import pandas as pd
+
+    roots = []
+    for seed in seeds:
+        rng = np.random.default_rng(seed)
+        roots.append(str(tmp_path / f"s{seed}"))
+        for name, rate in rates.items():
+            _write_condition(tmp_path / f"s{seed}", name, ac.OBJECT_TASKS, rate, rng, seed)
+    monkeypatch.setattr(sys, "argv", ["x", *roots, "--out", str(tmp_path / "rep")])
+    ac.main()
+    return pd.read_csv(tmp_path / "rep" / "comparisons.csv").set_index(["a", "b"])
+
+
+def test_several_seeds_are_paired_within_seed(tmp_path, monkeypatch):
+    c = _analyse(tmp_path, monkeypatch, [1, 2, 3], {"baseline": 0.93, "in": 0.93, "out": 0.80})
+    assert c.loc[("in", "out"), "n_pairs"] == 1050
+    assert c.loc[("in", "out"), "p_holm"] < 0.001 and c.loc[("in", "out"), "ci_lo"] > 0.05
+    assert c.loc[("baseline", "in"), "ci_lo"] < 0 < c.loc[("baseline", "in"), "ci_hi"]
+
+
+def test_repeating_the_same_outcomes_adds_no_evidence():
+    import analyze_controls as ac
+    import pandas as pd
+
+    rng = np.random.default_rng(0)
+    one = pd.DataFrame({"task_id": np.repeat([0, 1], 50), "init_state_id": np.tile(np.arange(50), 2),
+                        "diff": rng.choice([-1, 0, 1], 100, p=[0.1, 0.7, 0.2])})
+    three = pd.concat([one] * 3)
+    assert ac.cluster_ci(three, "diff") == pytest.approx(ac.cluster_ci(one, "diff"))
+    assert ac.sign_flip_p(three, "diff") == pytest.approx(ac.sign_flip_p(one, "diff"))
+    n10, n01 = int((one["diff"] == 1).sum()), int((one["diff"] == -1).sum())
+    assert ac.sign_flip_p(one, "diff") == pytest.approx(ac.mcnemar_exact(n10, n01), abs=0.01)
+
+
+def test_run_folder_cannot_mix_setups(tmp_path):
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
+    from record_environment import check
+
+    f = tmp_path / "environment.json"
+    check(f, {"gpu": "A"})
+    check(f, {"gpu": "A"})
+    with pytest.raises(SystemExit):
+        check(f, {"gpu": "B"})
