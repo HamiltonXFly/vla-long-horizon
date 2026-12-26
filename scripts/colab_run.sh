@@ -3,14 +3,15 @@
 #
 # Usage: bash scripts/colab_run.sh DRIVE_DIR N_EPISODES SEED [SEED ...]
 # Results are copied to DRIVE_DIR every 5 minutes and restored from there, so after a
-# disconnect the same command continues with the first unfinished condition.
+# disconnect the same command continues with the unfinished conditions.
+# DRIVE_DIR="" keeps them in outputs/ only. JOBS sets the number of parallel runs.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
 DRIVE="$1"; N_EP="$2"; shift 2
 VENV="${VENV:-/content/venv}"
-[ -d "$(dirname "$DRIVE")" ] || { echo "Google Drive is not mounted: $DRIVE"; exit 1; }
-mkdir -p "$DRIVE" outputs
+[ -z "$DRIVE" ] || [ -d "$(dirname "$DRIVE")" ] || { echo "Google Drive is not mounted: $DRIVE"; exit 1; }
+mkdir -p ${DRIVE:+"$DRIVE"} outputs
 
 if [ ! -f "$VENV/.ready" ]; then
   apt-get -qq update
@@ -26,16 +27,21 @@ VENDOR=/usr/share/glvnd/egl_vendor.d/10_nvidia.json
 [ -f "$VENDOR" ] || { mkdir -p "$(dirname "$VENDOR")"; echo '{"file_format_version":"1.0.0","ICD":{"library_path":"libEGL_nvidia.so.0"}}' > "$VENDOR"; }
 
 source "$VENV/bin/activate"
-export MUJOCO_GL=egl
+export MUJOCO_GL=egl LD_LIBRARY_PATH="/usr/lib64-nvidia${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+export OMP_NUM_THREADS=4
 python -c 'from libero.libero import get_assets_path; get_assets_path()' < /dev/null
 
-save() { rsync -a --no-perms --no-owner --no-group --exclude='*.mp4' outputs/ "$DRIVE/"; }
-rsync -a "$DRIVE/" outputs/
+save() { [ -z "$DRIVE" ] || rsync -a --no-perms --no-owner --no-group --exclude='*.mp4' outputs/ "$DRIVE/"; }
+[ -z "$DRIVE" ] || rsync -a "$DRIVE/" outputs/
 ( while sleep 300; do save || true; done ) &
 SAVER=$!
 trap 'kill $SAVER 2>/dev/null; save' EXIT
 
-for SEED in "$@"; do
-  bash scripts/run_controls.sh "$SEED" "$N_EP"
-  save
-done
+# One job per seed and condition; baselines first. An L4 has room for two at a time.
+CONDITIONS="baseline in out reset10 mid10 mid6 mid3 noise noise_vel noise_late stop noise06 noise10"
+for SEED in "$@"; do ONLY=none bash scripts/run_controls.sh "$SEED" "$N_EP"; done
+for C in $CONDITIONS; do for SEED in "$@"; do echo "$SEED $C"; done; done |
+  xargs -P "${JOBS:-2}" -L 1 bash -c 'ONLY="$2" bash scripts/run_controls.sh "$1" "$0"' "$N_EP"
+save
+for SEED in "$@"; do bash scripts/run_controls.sh "$SEED" "$N_EP" > /dev/null; done
+echo "ALL DONE"

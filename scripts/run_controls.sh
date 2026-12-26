@@ -15,6 +15,7 @@
 # Usage: bash scripts/run_controls.sh [SEED] [N_EPISODES]
 # Finished conditions are skipped, so the script can simply be restarted.
 # Quick check first:  bash scripts/run_controls.sh 1000 1
+# ONLY="baseline in" runs just these conditions and skips the report.
 # EXTRA_ARGS is passed on to lerobot-eval for every condition, e.g.
 #   EXTRA_ARGS="--policy.dtype=bfloat16" bash scripts/run_controls.sh
 set -euo pipefail
@@ -33,6 +34,7 @@ python scripts/record_environment.py "$ROOT"   # stops if ROOT was started on an
 # run NAME TASK_IDS [VAR=VALUE ...]
 run() {
   local name="$1" tasks="$2"; shift 2
+  if [ -n "${ONLY:-}" ] && [[ " $ONLY " != *" $name "* ]]; then return; fi
   local out="$ROOT/$name" n_tasks want have=0
   n_tasks=$(tr -cd ',' <<<"$tasks" | wc -c)
   want=$(( (n_tasks + 1) * N_EP ))
@@ -67,4 +69,5 @@ run mid6       "$OBJ" VLA_PERTURB_MODE=object     VLA_PERTURB_MAG=0.06
 run noise06    "$ARM" VLA_PERTURB_MODE=robot      VLA_PERTURB_MAG=0.06
 run noise10    "$ARM" VLA_PERTURB_MODE=robot      VLA_PERTURB_MAG=0.10
 
+[ -z "${ONLY:-}" ] || exit 0
 python analysis/analyze_controls.py "$ROOT" --out "reports/controls_seed${SEED}_n${N_EP}"
