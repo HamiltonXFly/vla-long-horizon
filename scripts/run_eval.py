@@ -3,13 +3,13 @@
 
 Usage (all normal lerobot-eval arguments are passed through):
 
-    VLA_LOG_DIR=outputs/baseline_seed1000 \
+    VLA_LOG_DIR=outputs/controls_seed1000_n50/baseline \
     python scripts/run_eval.py \
         --policy.path=lerobot/pi05_libero_finetuned \
         --env.type=libero --env.task=libero_10 \
         --eval.batch_size=1 --eval.n_episodes=50 \
         --policy.n_action_steps=10 --policy.compile_model=false \
-        --seed=1000 --output_dir=outputs/baseline_seed1000/lerobot
+        --seed=1000 --output_dir=outputs/controls_seed1000_n50/baseline/lerobot
 
 Perturbation is configured with VLA_PERTURB_MODE / VLA_PERTURB_MAG /
 VLA_PERTURB_DELAY / VLA_PERTURB_SEED (see vlalh/instrument.py).
@@ -34,7 +34,7 @@ def _check_args(argv: list[str]) -> None:
             "in the main process, which LeRobot only uses for a single env per task."
         )
     if not os.environ.get("VLA_LOG_DIR"):
-        sys.exit("[vlalh] Please set VLA_LOG_DIR, e.g. VLA_LOG_DIR=outputs/baseline_seed1000")
+        sys.exit("[vlalh] Please set VLA_LOG_DIR, e.g. VLA_LOG_DIR=outputs/controls_seed1000_n50/baseline")
 
 
 def main() -> None:

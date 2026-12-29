@@ -55,6 +55,7 @@ class Episode:
     perturb_mag: float
     first_partial_step: int | None
     summary: dict
+    seed: int = 0
 
 
 def _state_from_npz(e) -> tuple[np.ndarray, np.ndarray]:
@@ -95,6 +96,7 @@ def load_run(run_dir: Path) -> list[Episode]:
                 perturb_mag=float(cfg.get("perturb_mag", 0.0)),
                 first_partial_step=r.get("first_partial_step"),
                 summary=r,
+                seed=int(cfg.get("perturb_seed", 0)),
             )
         )
     return out

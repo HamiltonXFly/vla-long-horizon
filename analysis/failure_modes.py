@@ -1,7 +1,8 @@
 #!/usr/bin/env python
-"""Heuristic failure-mode labels for failed episodes of an instrumented run.
+"""Heuristic failure-mode labels for failed episodes of instrumented runs.
 
-    python analysis/failure_modes.py outputs/baseline_seed1000 --out reports/baseline
+    python analysis/failure_modes.py outputs/controls_seed*_n50/baseline --out reports/baseline
+    python analysis/failure_modes.py outputs/controls_seed*_n50/{mid3,mid6,mid10,in,out,reset10,noise,noise06,noise10,stop,noise_vel,noise_late} --out reports/controls
 
 Labels are computed from logged trajectories and are NOT mutually exclusive.
 All criteria are deliberately simple so they can be checked against videos:
@@ -23,6 +24,8 @@ from pathlib import Path
 
 import numpy as np
 import pandas as pd
+
+from analyze_controls import load, seed_of
 
 STALL_WINDOW, STALL_PATH_M = 150, 0.15
 LIFT_M = 0.05
@@ -54,7 +57,7 @@ def label(run: Path, r: dict) -> dict:
                     if z.size and z.max() - z[0] > LIFT_M:
                         carried = True
     return {
-        "task_id": r["task_id"], "init_state_id": r["init_state_id"],
+        "condition": run.name, "seed": seed_of(run), "task_id": r["task_id"], "init_state_id": r["init_state_id"],
         "first_subgoal_step": t1, "eef_path_last150_m": round(path, 3), "closes_after_first": closes,
         "stall": path < STALL_PATH_M, "regression": regression, "carried_not_placed": carried,
         "repeated_grasp": closes >= REPEATED_CLOSES, "no_subgoal": t1 is None,
@@ -63,18 +66,25 @@ def label(run: Path, r: dict) -> dict:
 
 def main() -> None:
     ap = argparse.ArgumentParser()
-    ap.add_argument("run", type=Path)
+    ap.add_argument("runs", type=Path, nargs="+")
     ap.add_argument("--out", type=Path, default=Path("reports/baseline"))
     args = ap.parse_args()
     args.out.mkdir(parents=True, exist_ok=True)
-    rows = [json.loads(l) for l in (args.run / "summary.jsonl").read_text().splitlines() if l.strip()]
-    df = pd.DataFrame([label(args.run, r) for r in rows if not r["success"]])
+    rows = []
+    for run in args.runs:
+        used = load(run).set_index(["task_id", "init_state_id"])["used"]  # same exclusions as analyze_controls.py
+        for r in map(json.loads, (run / "summary.jsonl").read_text().splitlines()):
+            if not r["success"] and (run.name == "baseline" or used[(r["task_id"], r["init_state_id"])]):
+                rows.append(label(run, r))
+    df = pd.DataFrame(rows)
     df.to_csv(args.out / "failure_modes.csv", index=False)
     flags = ["stall", "regression", "carried_not_placed", "repeated_grasp", "no_subgoal"]
-    print(f"{len(df)} failed episodes")
-    for f in flags:
-        print(f"  {f:20s} {int(df[f].sum()):3d}   tasks: {sorted(df.loc[df[f], 'task_id'].tolist())}")
-    print(f"  {'none of the above':20s} {int((~df[flags].any(axis=1)).sum()):3d}")
+    df["other"] = ~df[flags].any(axis=1)
+    table = df.groupby("condition")[flags + ["other"]].sum()
+    table.insert(0, "failed", df.groupby("condition").size())
+    print(table.to_string())
+    print("\nper task")
+    print(df.groupby("task_id")[flags + ["other"]].sum().to_string())
 
 
 if __name__ == "__main__":

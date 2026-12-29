@@ -5,12 +5,13 @@ MuJoCo is deterministic, so the same initial state + the same action sequence (+
 perturbation at the same step) reproduces the episode without running the policy again.
 The script prints the max end-effector deviation from the log as a check.
 
-    MUJOCO_GL=egl python scripts/render_episodes.py
+    MUJOCO_GL=egl python scripts/render_episodes.py [NAME ...]    # default: all
 """
 
 from __future__ import annotations
 
 import json
+import sys
 from pathlib import Path
 
 import numpy as np
@@ -27,19 +28,25 @@ SIZE = 256
 MAX_DEV_MM = 10.0        # accept a replay only if the gripper stays within 1 cm of the log
                          # and the outcome (success / failure) is the same
 
-B, P = "outputs/baseline_seed1000", "outputs/perturb_auto_mag0.10_delay5_seed1000"
+
+def run_dir(seed: int, condition: str) -> str:
+    return f"outputs/controls_seed{seed}_n50/{condition}"
+
+
+# A name listed twice is a fallback: the first exact replay is used.
 # (file name, run dir, task id, candidate init states in order of preference, caption)
 EPISODES = [
-    ("success", B, 8, [0], "Success"),
-    ("stall", B, 8, [3], "Stops moving after step 1"),
-    ("carried_not_placed", B, 8, [6, 39], "Lifts the 2nd pot, never places it"),
-    ("repeated_grasp", B, 8, [47], "Grasps again and again"),
-    ("regression", B, 8, [27, 23], "Undoes step 1"),
-    ("no_subgoal", B, 0, [49], "Never completes step 1"),
-    ("object_shift_recovered", P, 0, [0], "Object moved 10 cm: recovers"),
-    ("object_shift_failed", P, 0, [3], "Object moved 10 cm: fails"),
-    ("arm_push_recovered", P, 9, [0], "Arm pushed: recovers"),
-    ("arm_push_failed", P, 9, [2, 4, 5, 10, 11, 12], "Arm pushed: fails"),
+    ("success", run_dir(1000, "baseline"), 8, [0, 1, 2], "Success"),
+    ("stall", run_dir(1000, "baseline"), 8, [13, 41, 9], "Stops moving after step 1"),
+    ("carried_not_placed", run_dir(2000, "baseline"), 8, [47, 39], "Lifts the 2nd pot, never places it"),
+    ("repeated_grasp", run_dir(2000, "baseline"), 8, [6], "Grasps again and again"),
+    ("regression", run_dir(1000, "baseline"), 6, [21], "Undoes step 1"),
+    ("regression", run_dir(3000, "baseline"), 6, [38, 31], "Undoes step 1"),
+    ("no_subgoal", run_dir(1000, "baseline"), 0, [14, 49], "Never completes step 1"),
+    ("object_shift_succeeds", run_dir(1000, "mid10"), 0, [0, 1, 2], "Object moved 10 cm: succeeds"),
+    ("object_shift_failed", run_dir(1000, "mid10"), 0, [3, 8, 9], "Object moved 10 cm: fails"),
+    ("arm_offset_succeeds", run_dir(1000, "noise"), 9, [0, 1, 3], "Arm offset 0.03 rad: succeeds"),
+    ("arm_offset_failed", run_dir(1000, "noise"), 9, [2, 10, 11, 23], "Arm offset 0.03 rad: fails"),
 ]
 
 
@@ -127,8 +134,11 @@ def to_gif(frames, r, caption: str, perturb_step: int | None, path: Path) -> Non
 
 def main() -> None:
     OUT.mkdir(parents=True, exist_ok=True)
-    chosen = {}
+    only, index, done = sys.argv[1:], OUT / "episodes.json", set()
+    chosen = json.loads(index.read_text()) if only and index.exists() else {}
     for name, run, task, inits, caption in EPISODES:
+        if name in done or (only and name not in only):
+            continue
         for init in inits:
             frames, r, dev, pstep, ok, first_div = replay(run, task, init)
             exact = dev * 1000 <= MAX_DEV_MM and ok == r["success"]
@@ -137,6 +147,7 @@ def main() -> None:
             if exact:
                 to_gif(frames, r, caption, pstep, OUT / f"{name}.gif")
                 chosen[name] = {"run": run, "task_id": task, "init_state_id": init, "max_dev_mm": round(dev * 1000, 3)}
+                done.add(name)
                 break
         else:
             print(f"  -> no exact replay for {name}, skipped")

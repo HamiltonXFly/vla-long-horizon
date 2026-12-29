@@ -1,29 +1,30 @@
 #!/usr/bin/env python
 """Part 2: can a small world model tell, shortly after a disturbance, whether
-π0.5 will recover?
+the episode will fail?
 
     python analysis/part2_failure_monitor.py \
-        --baseline outputs/baseline_seed1000 \
-        --perturbed outputs/perturb_auto_mag0.03_delay5_seed1000 \
-                    outputs/perturb_auto_mag0.06_delay5_seed1000 \
-                    outputs/perturb_auto_mag0.10_delay5_seed1000 \
+        --baseline outputs/controls_seed*_n50/baseline \
+        --perturbed outputs/controls_seed*_n50/{mid3,mid6,mid10,noise,noise06,noise10} \
         --out reports/part2
 
 Protocol
 --------
 1. Train an action-conditioned dynamics model (vlalh/world_model.py) on the
-   successful *unperturbed* baseline episodes with init_state_id < 35;
-   calibrate residual scales on successful baseline episodes with id >= 35.
+   successful *unperturbed* baseline episodes with init_state_id 0-29 and
+   calibrate residual scales on those with id 30-34. All tests use id 35-49 only,
+   so the model has seen no episode from a test initial state, under any seed.
    No perturbed episode is ever used for training.
-2. For every perturbed episode (perturbation at step p) pick a decision time
+2. For every perturbed test episode (perturbation at step p) pick a decision time
    tau = p + W. Only information up to tau may be used. Episodes that already
-   ended before tau, and physics-unstable episodes, are excluded.
+   ended before tau are excluded, and so are episodes with unstable physics or a
+   collision of the shifted object (the same rule as in analyze_controls.py).
 3. Predict the final outcome (failure = 1) with
      - WM residual    : mean residual score of predictions that are complete by tau
      - WM residual (linear): same with a ridge-regression dynamics model
      - Stall heuristic: negative end-effector path length in (p, tau]
      - Magnitude      : the perturbation size (an oracle only available in simulation)
-   and report AUROC with 95% bootstrap CIs. "Within-magnitude" / "within-task" /
+   and report AUROC with 95% bootstrap CIs that resample initial states, because seeds
+   and magnitudes share them. "Within-magnitude" / "within-task" /
    "within-task x magnitude" AUROCs average the AUROC computed separately inside
    each stratum (weighted by size). They ask whether a score adds information
    beyond knowing how hard the perturbation was and which task is running.
@@ -40,31 +41,19 @@ import numpy as np
 import pandas as pd
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from analyze_controls import is_collided, is_unstable  # noqa: E402
 from vlalh.world_model import DynamicsModel, Episode, load_run, training_set  # noqa: E402
 
 K = 10
 WINDOWS = [20, 40, 80]
-JUMP_THRESHOLD_M = 0.15
+TRAIN_BELOW, TEST_FROM = 30, 35  # init_state_id: 0-29 train, 30-34 calibration, 35-49 test
 SERIES = {"WM residual (MLP)": "#2a78d6", "WM residual (linear)": "#eb6834",
           "Stall heuristic": "#1baf7a", "Magnitude (sim oracle)": "#8a8a85"}
 TEXT_PRIMARY, TEXT_SECONDARY, GRID = "#1f1f1e", "#5f5e5a", "#e4e3df"
 
 
 # --------------------------------------------------------------------------- #
-def unstable(ep: Episode) -> bool:
-    p = ep.perturb_step
-    if p is None:
-        return False
-    obj = ep.state[:, 12:]
-    if not np.isfinite(obj).all():
-        return True
-    pos = obj.reshape(ep.n_steps, -1, 3)
-    step = np.linalg.norm(np.diff(pos, axis=0), axis=2)
-    step[max(p - 1, 0) : p + 1] = 0.0
-    after = step[max(p - 1, 0) :]
-    return bool(after.size and after.max() > JUMP_THRESHOLD_M)
-
-
 def first_subgoal_step(ep: Episode) -> int | None:
     s = ep.summary
     init = s["initially_true"] or [False] * len(s["predicates"])
@@ -80,12 +69,14 @@ def auroc(y: np.ndarray, s: np.ndarray) -> float:
     return float(roc_auc_score(y, s))
 
 
-def boot_ci(y, s, n=1000, seed=0):
+def boot_ci(y, s, state, other=None, n=1000, seed=0):
+    """95% interval of AUROC(s), or of AUROC(s) - AUROC(other) on the same episodes."""
     rng = np.random.default_rng(seed)
+    groups = [np.flatnonzero(state == g) for g in np.unique(state)]
     vals = []
     for _ in range(n):
-        i = rng.integers(0, len(y), len(y))
-        v = auroc(y[i], s[i])
+        i = np.concatenate([groups[j] for j in rng.integers(0, len(groups), len(groups))])
+        v = auroc(y[i], s[i]) - (auroc(y[i], other[i]) if other is not None else 0.0)
         if not np.isnan(v):
             vals.append(v)
     return (float(np.percentile(vals, 2.5)), float(np.percentile(vals, 97.5))) if vals else (np.nan, np.nan)
@@ -121,16 +112,17 @@ def features_at(ep: Episode, p: int, W: int, res_mlp: np.ndarray, res_lin: np.nd
 
 def main() -> None:
     ap = argparse.ArgumentParser()
-    ap.add_argument("--baseline", type=Path, required=True)
+    ap.add_argument("--baseline", type=Path, nargs="+", required=True)
     ap.add_argument("--perturbed", type=Path, nargs="+", required=True)
     ap.add_argument("--out", type=Path, default=Path("reports/part2"))
     args = ap.parse_args()
     args.out.mkdir(parents=True, exist_ok=True)
     rng_seed = 0
 
-    base = load_run(args.baseline)
-    train = [e for e in base if e.success and e.init_state_id < 35]
-    calib = [e for e in base if e.success and e.init_state_id >= 35]
+    base = [e for run in args.baseline for e in load_run(run)]
+    train = [e for e in base if e.success and e.init_state_id < TRAIN_BELOW]
+    calib = [e for e in base if e.success and TRAIN_BELOW <= e.init_state_id < TEST_FROM]
+    held_out = [e for e in base if e.success and e.init_state_id >= TEST_FROM]
     print(f"train episodes {len(train)}, calibration episodes {len(calib)}")
 
     X, Y, M = training_set(train, K, stride=2)
@@ -138,8 +130,8 @@ def main() -> None:
     mlp = DynamicsModel("mlp", K, seed=rng_seed).fit(X, Y, M).calibrate(calib)
     lin = DynamicsModel("ridge", K).fit(X, Y, M).calibrate(calib)
 
-    # held-out prediction quality (R^2 on calibration episodes)
-    Xc, Yc, Mc = training_set(calib, K, stride=1)
+    # held-out prediction quality (R^2 on successful unperturbed test episodes)
+    Xc, Yc, Mc = training_set(held_out, K, stride=1)
     quality = {}
     for name, mdl in [("mlp", mlp), ("linear", lin)]:
         P = mdl.predict(Xc)
@@ -150,18 +142,21 @@ def main() -> None:
     print("held-out R^2:", {k: round(v, 3) for k, v in quality.items()})
 
     # ---------------- perturbed episodes ----------------
-    pert = [e for run in args.perturbed for e in load_run(run)
-            if e.perturb_kind in ("object_shift_xy", "joint_noise")]
-    n_unstable = sum(unstable(e) for e in pert)
-    pert = [e for e in pert if not unstable(e)]
+    pert, n_unstable = [], 0
+    for run in args.perturbed:
+        for e in load_run(run):
+            if e.init_state_id < TEST_FROM or e.perturb_kind not in ("object_shift_xy", "joint_noise"):
+                continue
+            if is_unstable(run, e.summary) or is_collided(run, e.summary):
+                n_unstable += 1
+            else:
+                pert.append(e)
     res_cache = {id(e): (mlp.residual_series(e), lin.residual_series(e)) for e in pert}
 
     # unperturbed reference: same decision rule, anchored at first sub-goal + 5 steps.
-    # Only init states 35-49: successes with id < 35 were training data (their residual
-    # would be optimistically low and inflate the AUROC).
     base_eval = []
     for e in base:
-        if e.init_state_id < 35:
+        if e.init_state_id < TEST_FROM:
             continue
         t1 = first_subgoal_step(e)
         if t1 is not None and e.summary["n_steps"] > t1 + 5:
@@ -171,7 +166,7 @@ def main() -> None:
     rows, per_ep = [], []
     for kind in ["object_shift_xy", "joint_noise", "unperturbed"]:
         for W in WINDOWS:
-            feats, ys, mags, tasks = [], [], [], []
+            feats, ys, mags, tasks, states = [], [], [], [], []
             items = [(e, e.perturb_step) for e in pert if e.perturb_kind == kind] if kind != "unperturbed" else base_eval
             cache = res_cache if kind != "unperturbed" else res_base
             n_ended = 0
@@ -185,22 +180,26 @@ def main() -> None:
                 ys.append(0 if e.success else 1)
                 mags.append(e.perturb_mag)
                 tasks.append(e.task_id)
+                states.append(100 * e.task_id + e.init_state_id)
                 if W == 40:
-                    per_ep.append({"kind": kind, "run": e.run, "task_id": e.task_id, "init_state_id": e.init_state_id,
+                    per_ep.append({"kind": kind, "run": e.run, "seed": e.seed, "task_id": e.task_id, "init_state_id": e.init_state_id,
                                    "magnitude": e.perturb_mag, "failed": int(not e.success), **f})
             y = np.array(ys)
             mags = np.array(mags)
-            tasks = np.array(tasks)
+            tasks, states = np.array(tasks), np.array(states)
             task_mag = np.array([f"{t}_{m}" for t, m in zip(tasks, mags)])
             for name in SERIES:
                 if kind == "unperturbed" and name == "Magnitude (sim oracle)":
                     continue
                 s = np.array([f[name] for f in feats])
                 a = auroc(y, s)
-                lo, hi = boot_ci(y, s, seed=rng_seed)
+                lo, hi = boot_ci(y, s, states, seed=rng_seed)
+                stall = np.array([f["Stall heuristic"] for f in feats])
+                dlo, dhi = boot_ci(y, s, states, other=stall, seed=rng_seed)
                 rows.append({"kind": kind, "decision_steps_after": W, "predictor": name, "n": len(y),
                              "n_fail": int(y.sum()), "n_ended_before_decision": n_ended,
                              "auroc": a, "ci_lo": lo, "ci_hi": hi,
+                             "minus_stall": a - auroc(y, stall), "minus_stall_lo": dlo, "minus_stall_hi": dhi,
                              "auroc_within_magnitude": within_strata_auroc(y, s, mags) if kind != "unperturbed" else np.nan,
                              "auroc_within_task": within_strata_auroc(y, s, tasks),
                              "auroc_within_task_x_magnitude": within_strata_auroc(y, s, task_mag) if kind != "unperturbed" else np.nan})
@@ -209,7 +208,7 @@ def main() -> None:
     df.to_csv(args.out / "auroc.csv", index=False)
     pd.DataFrame(per_ep).to_csv(args.out / "episode_scores_W40.csv", index=False)
     json.dump({"K": K, "windows": WINDOWS, "n_train_episodes": len(train), "n_calib_episodes": len(calib),
-               "n_train_samples": int(len(X)), "n_unstable_excluded": int(n_unstable), **quality},
+               "n_train_samples": int(len(X)), "n_unstable_or_collided_excluded": int(n_unstable), **quality},
               open(args.out / "summary.json", "w"), indent=2)
     with pd.option_context("display.width", 220, "display.max_columns", 20):
         print(df.round(3).to_string(index=False))
@@ -246,7 +245,7 @@ def main() -> None:
     axes[0].set_ylabel("AUROC for predicting failure", fontsize=8, color=TEXT_PRIMARY)
     handles, labels = axes[0].get_legend_handles_labels()
     fig.legend(handles, labels, frameon=False, fontsize=8, ncol=4, loc="lower center", labelcolor=TEXT_SECONDARY)
-    fig.suptitle("Can we tell early whether π0.5 will recover?  (95% bootstrap CI; dashed = chance)",
+    fig.suptitle("Can we tell early whether the episode will fail?  (95% bootstrap CI; dashed = chance)",
                  fontsize=10, color=TEXT_PRIMARY, x=0.01, ha="left")
     fig.tight_layout(rect=(0, 0.07, 1, 1))
     fig.savefig(args.out / "fig_auroc_vs_time.png")
@@ -257,7 +256,7 @@ def main() -> None:
     fig, axes = plt.subplots(1, 2, figsize=(9, 3.4), dpi=160, sharey=True)
     for ax, kind in zip(axes, ["object_shift_xy", "joint_noise"]):
         q = sc[sc["kind"] == kind]
-        for failed, color, lab in [(0, "#2a78d6", "recovered"), (1, "#eb6834", "failed")]:
+        for failed, color, lab in [(0, "#2a78d6", "succeeded"), (1, "#eb6834", "failed")]:
             v = np.sort(q.loc[q["failed"] == failed, "WM residual (MLP)"].to_numpy())
             ax.step(v, np.arange(1, len(v) + 1) / len(v), where="post", color=color, linewidth=2,
                     label=f"{lab} (n={len(v)})")
@@ -272,7 +271,7 @@ def main() -> None:
     fig.tight_layout()
     fig.savefig(args.out / "fig_residual_distribution.png")
     plt.close(fig)
-    print(f"\nexcluded unstable: {n_unstable}; wrote {args.out}")
+    print(f"\nexcluded (unstable or collided): {n_unstable}; wrote {args.out}")
 
 
 if __name__ == "__main__":

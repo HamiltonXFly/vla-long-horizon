@@ -1,62 +1,62 @@
 {
  "success": {
-  "run": "outputs/baseline_seed1000",
+  "run": "outputs/controls_seed1000_n50/baseline",
   "task_id": 8,
   "init_state_id": 0,
   "max_dev_mm": 0.0
  },
  "stall": {
-  "run": "outputs/baseline_seed1000",
+  "run": "outputs/controls_seed1000_n50/baseline",
   "task_id": 8,
-  "init_state_id": 3,
-  "max_dev_mm": 0.0
+  "init_state_id": 13,
+  "max_dev_mm": 5.791
  },
  "carried_not_placed": {
-  "run": "outputs/baseline_seed1000",
-  "task_id": 8,
-  "init_state_id": 39,
-  "max_dev_mm": 0.0
- },
- "repeated_grasp": {
-  "run": "outputs/baseline_seed1000",
+  "run": "outputs/controls_seed2000_n50/baseline",
   "task_id": 8,
   "init_state_id": 47,
-  "max_dev_mm": 0.0
+  "max_dev_mm": 0.733
  },
- "regression": {
-  "run": "outputs/baseline_seed1000",
+ "repeated_grasp": {
+  "run": "outputs/controls_seed2000_n50/baseline",
   "task_id": 8,
-  "init_state_id": 27,
-  "max_dev_mm": 2.909
+  "init_state_id": 6,
+  "max_dev_mm": 0.0
  },
  "no_subgoal": {
-  "run": "outputs/baseline_seed1000",
+  "run": "outputs/controls_seed1000_n50/baseline",
   "task_id": 0,
-  "init_state_id": 49,
+  "init_state_id": 14,
   "max_dev_mm": 0.0
  },
- "object_shift_recovered": {
-  "run": "outputs/perturb_auto_mag0.10_delay5_seed1000",
+ "object_shift_succeeds": {
+  "run": "outputs/controls_seed1000_n50/mid10",
   "task_id": 0,
   "init_state_id": 0,
   "max_dev_mm": 0.0
  },
  "object_shift_failed": {
-  "run": "outputs/perturb_auto_mag0.10_delay5_seed1000",
+  "run": "outputs/controls_seed1000_n50/mid10",
   "task_id": 0,
   "init_state_id": 3,
   "max_dev_mm": 0.0
  },
- "arm_push_recovered": {
-  "run": "outputs/perturb_auto_mag0.10_delay5_seed1000",
+ "arm_offset_succeeds": {
+  "run": "outputs/controls_seed1000_n50/noise",
   "task_id": 9,
   "init_state_id": 0,
   "max_dev_mm": 0.0
  },
- "arm_push_failed": {
-  "run": "outputs/perturb_auto_mag0.10_delay5_seed1000",
+ "arm_offset_failed": {
+  "run": "outputs/controls_seed1000_n50/noise",
   "task_id": 9,
   "init_state_id": 2,
-  "max_dev_mm": 9.1
+  "max_dev_mm": 7.989
+ },
+ "regression": {
+  "run": "outputs/controls_seed1000_n50/baseline",
+  "task_id": 6,
+  "init_state_id": 21,
+  "max_dev_mm": 0.0
  }
 }

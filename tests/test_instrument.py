@@ -188,20 +188,19 @@ def test_logging_and_perturbation(tmp_path):
     sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "analysis"))
     import analyze_stages as an
 
-    df = an.enrich(an.load_run(tmp_path))
-    assert set(df["stage"]) <= {"none", "partial", "complete"}
-    pt, pr = an.per_task(df), an.per_run(df)
-    assert pr["n_perturbed"].iloc[0] == 2
+    df = an.load(tmp_path)
+    assert len(df) == 2 and set(df["stage"]) <= {"none", "partial", "complete"}
+    assert df["n_subgoals"].tolist() == [2, 2] and df["first_subgoal_step"].iloc[0] == 7
+    assert sum(r["perturbed"] for r in rows) == 2
     out = tmp_path / "report"
     out.mkdir()
-    an.fig_task_success(pt, tmp_path.name, out)
-    an.fig_stage_outcome(pt, tmp_path.name, out)
+    an.fig_stage_outcome(df, out)
     assert (out / "fig_stage_outcome.png").exists()
 
 
 def test_wilson():
     sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "analysis"))
-    import analyze_stages as an
+    import analyze_controls as an
 
     lo, hi = an.wilson(3, 3)
     assert abs(lo - 0.4385) < 1e-3 and hi == 1.0  # matches LeRobot's reported CI for 3/3

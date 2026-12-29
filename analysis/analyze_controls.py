@@ -6,7 +6,7 @@
 Every comparison is paired: the same task, initial state and seed under two conditions.
 Only episodes that reached the first sub-goal (and, for mid-episode conditions,
 were actually perturbed) are used. Episodes in which the physics became unstable
-after an object shift are excluded, as in analyze_perturbation.py, and so are
+after an object shift (an object moves more than 15 cm in one step) are excluded, and so are
 episodes in which the shifted object landed in another object and was pushed away.
 p-values are Holm-corrected over all comparisons.
 
@@ -77,6 +77,17 @@ def cluster_ci(df: pd.DataFrame, col: str, n_boot: int = 5000) -> tuple[float, f
         total += c[rng.integers(len(c), size=(n_boot, len(c)))].sum(axis=1)
     lo, hi = np.percentile(total[:, 0] / total[:, 1], [2.5, 97.5])
     return float(lo), float(hi)
+
+
+def rate_ci(df: pd.DataFrame, col: str = "success") -> tuple[float, float]:
+    """95% interval of a success rate: Wilson for one seed, resampled initial states for several."""
+    k, n = int(df[col].sum()), len(df)
+    if n == 0 or df["seed"].nunique() == 1:
+        return wilson(k, n)
+    if k in (0, n):  # the bootstrap has no spread here; count initial states instead of episodes
+        states = len(df.groupby(["task_id", "init_state_id"]))
+        return wilson(states if k else 0, states)
+    return cluster_ci(df, col)
 
 
 def sign_flip_p(df: pd.DataFrame, col: str, n_perm: int = 100_000) -> float:
@@ -209,7 +220,7 @@ def main() -> None:
                 continue
             u = d[d["used"]]
             k, n = int(u["success"].sum()), len(u)
-            lo, hi = wilson(k, n) if len(seeds) == 1 or n == 0 else cluster_ci(u, "success")
+            lo, hi = rate_ci(u)
             rates.append({"condition": c, "tasks": label, "episodes": len(d), "used": n, "successes": k,
                           "rate": k / n if n else np.nan, "ci_lo": lo, "ci_hi": hi,
                           "n_excluded": int((d["unstable"] | d["collided"]).sum()),
@@ -246,6 +257,14 @@ def main() -> None:
     for c in comps.itertuples():
         md.append(f"| {c.question} | {c.a} {pct(c.success_a)} | {c.b} {pct(c.success_b)} | {c.n_pairs} | "
                   f"{100 * c.diff:+.1f} points ({100 * c.ci_lo:+.1f} to {100 * c.ci_hi:+.1f}) | {c.p_holm:.2g} |")
+    if len(seeds) > 1:
+        md += ["", "## Per seed", "", "| Condition | Tasks | " + " | ".join(map(str, seeds)) + " |",
+               "|---" * (len(seeds) + 2) + "|"]
+        for r in rates.itertuples():
+            d = eps[(eps["condition"] == r.condition) & eps["used"]
+                    & eps["task_id"].isin(OBJECT_TASKS if r.tasks == "object" else ARM_TASKS)]
+            by_seed = d.groupby("seed")["success"].mean()
+            md.append(f"| {r.condition} | {r.tasks} | " + " | ".join(pct(by_seed[s]) for s in seeds) + " |")
     md += ["", "## Per task (successes / used episodes)", "",
            "| Condition | " + " | ".join(per_task.columns) + " |", "|---" * (len(per_task.columns) + 1) + "|"]
     md += [f"| {i} | " + " | ".join(row) + " |" for i, row in zip(per_task.index, per_task.to_numpy())]

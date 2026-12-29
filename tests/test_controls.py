@@ -183,3 +183,16 @@ def test_run_folder_cannot_mix_setups(tmp_path):
     check(f, {"gpu": "A"})
     with pytest.raises(SystemExit):
         check(f, {"gpu": "B"})
+
+
+def test_rate_ci_counts_initial_states_not_episodes():
+    import pandas as pd
+    from analyze_controls import rate_ci, wilson
+
+    df = pd.DataFrame([{"seed": s, "task_id": 0, "init_state_id": i, "success": True}
+                       for s in (1, 2, 3) for i in range(10)])
+    assert rate_ci(df[df["seed"] == 1]) == wilson(10, 10)
+    assert rate_ci(df) == wilson(10, 10)  # three seeds of the same states add no independent evidence
+    df.loc[df["init_state_id"] < 5, "success"] = False
+    lo, hi = rate_ci(df)
+    assert lo < 0.3 and hi > 0.7
